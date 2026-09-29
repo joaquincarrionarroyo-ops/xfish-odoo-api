@@ -276,5 +276,77 @@ app.get('/api/producto-historial/:id', async (req, res) => {
   } catch (error) { res.status(500).json({ error: "Error interno" }); }
 });
 
+// -------------------------------------------------------------------
+// 5. NUEVO ENDPOINT: OBTENER OPORTUNIDADES ACTIVAS DEL CRM DE ODOO
+// -------------------------------------------------------------------
+app.get('/api/crm-leads', async (req, res) => {
+    try {
+        const ODOO_API_KEY = req.headers['x-odoo-password'];
+        if (!ODOO_API_KEY) return res.status(401).json({ error: "Acceso denegado" });
+
+        const authPayload = { jsonrpc: "2.0", method: "call", params: { db: ODOO_DB, login: ODOO_USER, password: ODOO_API_KEY } };
+        const authRes = await axios.post(`${ODOO_URL}/web/session/authenticate`, authPayload);
+        let sessionId = null;
+        if (authRes.headers['set-cookie']) sessionId = authRes.headers['set-cookie'].find(c => c.startsWith('session_id=')).split(';')[0].split('=')[1];
+
+        // Trae las oportunidades activas que no estén archivadas ni marcadas como ganadas/perdidas.
+        const leadsPayload = {
+            jsonrpc: "2.0", method: "call",
+            params: {
+                model: "crm.lead", 
+                method: "search_read",
+                args: [[["active", "=", true]]],
+                kwargs: { 
+                    fields: ["id", "name", "email_from", "description", "create_date", "stage_id"], 
+                    order: "create_date desc", 
+                    limit: 30 
+                }
+            }
+        };
+        const leadsRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, leadsPayload, { headers: { 'Cookie': `session_id=${sessionId}` } });
+        res.json(leadsRes.data.result || []);
+    } catch (error) {
+        console.error("Error obteniendo CRM Leads:", error);
+        res.status(500).json({ error: "Error obteniendo oportunidades" });
+    }
+});
+
+// -------------------------------------------------------------------
+// 6. NUEVO ENDPOINT: RESPONDER CORREO DIRECTO EN EL CHATTER DE ODOO
+// -------------------------------------------------------------------
+app.post('/api/crm-responder', async (req, res) => {
+    try {
+        const ODOO_API_KEY = req.headers['x-odoo-password'];
+        const { lead_id, mensaje } = req.body;
+        
+        if (!ODOO_API_KEY) return res.status(401).json({ error: "Acceso denegado" });
+
+        const authPayload = { jsonrpc: "2.0", method: "call", params: { db: ODOO_DB, login: ODOO_USER, password: ODOO_API_KEY } };
+        const authRes = await axios.post(`${ODOO_URL}/web/session/authenticate`, authPayload);
+        let sessionId = null;
+        if (authRes.headers['set-cookie']) sessionId = authRes.headers['set-cookie'].find(c => c.startsWith('session_id=')).split(';')[0].split('=')[1];
+
+        // message_post inserta la respuesta en el historial de Odoo y envía el correo al cliente
+        const replyPayload = {
+            jsonrpc: "2.0", method: "call",
+            params: {
+                model: "crm.lead", 
+                method: "message_post",
+                args: [[parseInt(lead_id)]],
+                kwargs: { 
+                    body: mensaje, 
+                    message_type: "comment", 
+                    subtype_xmlid: "mail.mt_comment" 
+                }
+            }
+        };
+        const replyRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, replyPayload, { headers: { 'Cookie': `session_id=${sessionId}` } });
+        res.json({ success: true, message_id: replyRes.data.result });
+    } catch (error) {
+        console.error("Error publicando respuesta en CRM:", error);
+        res.status(500).json({ error: "Error enviando respuesta a Odoo" });
+    }
+});
+
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, () => console.log(`Servidor en puerto ${PORT}`));

@@ -277,37 +277,82 @@ app.get('/api/producto-historial/:id', async (req, res) => {
 });
 
 // -------------------------------------------------------------------
-// 5. NUEVO ENDPOINT: OBTENER OPORTUNIDADES ACTIVAS DEL CRM DE ODOO
-// -------------------------------------------------------------------
+// 5. ENDPOINT: OBTENER OPORTUNIDADES O MENSAJES DEL CRM DE ODOO
 app.get('/api/crm-leads', async (req, res) => {
     try {
         const ODOO_API_KEY = req.headers['x-odoo-password'];
         if (!ODOO_API_KEY) return res.status(401).json({ error: "Acceso denegado" });
 
-        const authPayload = { jsonrpc: "2.0", method: "call", params: { db: ODOO_DB, login: ODOO_USER, password: ODOO_API_KEY } };
+        const authPayload = { 
+            jsonrpc: "2.0", 
+            method: "call", 
+            params: { db: ODOO_DB, login: ODOO_USER, password: ODOO_API_KEY } 
+        };
         const authRes = await axios.post(`${ODOO_URL}/web/session/authenticate`, authPayload);
         let sessionId = null;
-        if (authRes.headers['set-cookie']) sessionId = authRes.headers['set-cookie'].find(c => c.startsWith('session_id=')).split(';')[0].split('=')[1];
+        if (authRes.headers['set-cookie']) {
+            sessionId = authRes.headers['set-cookie'].find(c => c.startsWith('session_id=')).split(';')[0].split('=')[1];
+        }
 
-        // Trae las oportunidades activas que no estén archivadas ni marcadas como ganadas/perdidas.
-        const leadsPayload = {
-            jsonrpc: "2.0", method: "call",
+        // Intento 1: Buscar en crm.lead con campos estándar básicos
+        try {
+            const leadsPayload = {
+                jsonrpc: "2.0", 
+                method: "call",
+                params: {
+                    model: "crm.lead", 
+                    method: "search_read",
+                    args: [[]], // sin filtros estrictos para evitar fallos de domain
+                    kwargs: { 
+                        fields: ["id", "name", "email_from", "description", "create_date"], 
+                        order: "create_date desc", 
+                        limit: 30 
+                    }
+                }
+            };
+            const leadsRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, leadsPayload, { 
+                headers: { 'Cookie': `session_id=${sessionId}` } 
+            });
+
+            if (leadsRes.data.result) {
+                return res.json(leadsRes.data.result);
+            }
+        } catch (crmErr) {
+            console.log("No se pudo leer crm.lead, probando fallback a mail.message...", crmErr.message);
+        }
+
+        // Intento 2 (Fallback): Si no hay crm.lead o no tiene permisos, traer mensajes/correos entrantes
+        const mailPayload = {
+            jsonrpc: "2.0",
+            method: "call",
             params: {
-                model: "crm.lead", 
+                model: "mail.message",
                 method: "search_read",
-                args: [[["active", "=", true]]],
-                kwargs: { 
-                    fields: ["id", "name", "email_from", "description", "create_date", "stage_id"], 
-                    order: "create_date desc", 
-                    limit: 30 
+                args: [[["message_type", "=", "email"]]],
+                kwargs: {
+                    fields: ["id", "subject", "email_from", "body", "date"],
+                    order: "date desc",
+                    limit: 30
                 }
             }
         };
-        const leadsRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, leadsPayload, { headers: { 'Cookie': `session_id=${sessionId}` } });
-        res.json(leadsRes.data.result || []);
+        const mailRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, mailPayload, {
+            headers: { 'Cookie': `session_id=${sessionId}` }
+        });
+
+        const mensajes = (mailRes.data.result || []).map(m => ({
+            id: m.id,
+            name: m.subject || "Sin asunto",
+            email_from: m.email_from || "",
+            description: m.body || "",
+            create_date: m.date
+        }));
+
+        res.json(mensajes);
+
     } catch (error) {
-        console.error("Error obteniendo CRM Leads:", error);
-        res.status(500).json({ error: "Error obteniendo oportunidades" });
+        console.error("Error obteniendo leads/mensajes:", error.message);
+        res.status(500).json({ error: "Error interno al consultar Odoo: " + error.message });
     }
 });
 

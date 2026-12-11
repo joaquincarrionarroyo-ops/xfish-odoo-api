@@ -225,7 +225,6 @@ app.get('/api/producto-historial/:id', async (req, res) => {
 
     const uniqueIcos = new Set();
 
-    // EXTRACCIÓN DEL ICO DESDE LA ORDEN DE COMPRA (Lectura directa)
     const purchaseIds = [...new Set(compras.filter(c => c.order_id).map(c => c.order_id[0]))];
     const purchasesMap = {};
     if (purchaseIds.length > 0) {
@@ -245,7 +244,6 @@ app.get('/api/producto-historial/:id', async (req, res) => {
     }
     compras.forEach(c => { c.ico = (c.order_id && purchasesMap[c.order_id[0]]) ? purchasesMap[c.order_id[0]] : '-'; });
 
-    // EXTRACCIÓN DEL ICO DESDE EL REMITO DE RECEPCIÓN (Lectura directa)
     const pickingIds = [...new Set(movs.filter(m => m.picking_id).map(m => m.picking_id[0]))];
     const pickingsMap = {};
     if (pickingIds.length > 0) {
@@ -270,7 +268,7 @@ app.get('/api/producto-historial/:id', async (req, res) => {
         ventas: salesRes.data.result || [], 
         compras: compras, 
         movimientos: movs,
-        icos_registrados: Array.from(uniqueIcos) // Mandamos los ICO detectados al frontend
+        icos_registrados: Array.from(uniqueIcos)
     });
 
   } catch (error) { res.status(500).json({ error: "Error interno" }); }
@@ -294,7 +292,6 @@ app.get('/api/crm-leads', async (req, res) => {
             sessionId = authRes.headers['set-cookie'].find(c => c.startsWith('session_id=')).split(';')[0].split('=')[1];
         }
 
-        // Intento 1: Buscar en crm.lead con campos estándar básicos
         try {
             const leadsPayload = {
                 jsonrpc: "2.0", 
@@ -302,7 +299,7 @@ app.get('/api/crm-leads', async (req, res) => {
                 params: {
                     model: "crm.lead", 
                     method: "search_read",
-                    args: [[]], // sin filtros estrictos para evitar fallos de domain
+                    args: [[]],
                     kwargs: { 
                         fields: ["id", "name", "email_from", "description", "create_date"], 
                         order: "create_date desc", 
@@ -321,7 +318,6 @@ app.get('/api/crm-leads', async (req, res) => {
             console.log("No se pudo leer crm.lead, probando fallback a mail.message...", crmErr.message);
         }
 
-        // Intento 2 (Fallback): Si no hay crm.lead o no tiene permisos, traer mensajes/correos entrantes
         const mailPayload = {
             jsonrpc: "2.0",
             method: "call",
@@ -371,7 +367,6 @@ app.post('/api/crm-responder', async (req, res) => {
         let sessionId = null;
         if (authRes.headers['set-cookie']) sessionId = authRes.headers['set-cookie'].find(c => c.startsWith('session_id=')).split(';')[0].split('=')[1];
 
-        // message_post inserta la respuesta en el historial de Odoo y envía el correo al cliente
         const replyPayload = {
             jsonrpc: "2.0", method: "call",
             params: {
@@ -403,7 +398,7 @@ const MODELOS_PERMITIDOS_GPT = new Set([
     "product.product", "product.template",
     "stock.quant", "stock.picking",
     "res.partner", "res.users", "crm.team", "crm.lead",
-    "ir.attachment", "account.report"
+    "ir.attachment", "account.report", "res.company"
 ]);
 
 async function autenticarOdoo(apiKey) {
@@ -434,7 +429,7 @@ app.post('/mcp', async (req, res) => {
             result: {
                 protocolVersion: "2024-11-05",
                 capabilities: { tools: {} },
-                serverInfo: { name: "xfish-odoo-mcp", version: "1.4.0" }
+                serverInfo: { name: "xfish-odoo-mcp", version: "1.5.0" }
             }
         });
     }
@@ -458,7 +453,7 @@ app.post('/mcp', async (req, res) => {
                             properties: {
                                 model: {
                                     type: "string",
-                                    description: "Ej: sale.order, sale.order.line, account.move, product.product, stock.quant, res.partner, crm.lead, ir.attachment, account.report"
+                                    description: "Ej: sale.order, sale.order.line, account.move, product.product, stock.quant, res.partner, crm.lead, ir.attachment, account.report, res.company"
                                 },
                                 odoo_method: {
                                     type: "string",
@@ -563,6 +558,7 @@ app.post('/mcp', async (req, res) => {
     }
 
     if (method === 'tools/call' && params?.name === 'exportar_libro_iva') {
+        const errores = [];
         try {
             const ODOO_API_KEY = req.headers['x-odoo-password'];
             if (!ODOO_API_KEY) {
@@ -605,21 +601,31 @@ app.post('/mcp', async (req, res) => {
                 targetReportId = report.id;
             }
 
-            // 1. Obtener opciones del reporte para el rango de fechas
+            // 1. Obtener opciones del reporte con el filtro de fecha y tipo (sale / purchase)
             const optsRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
                 jsonrpc: "2.0",
                 method: "call",
                 params: {
                     model: "account.report",
                     method: "get_options",
-                    args: [[targetReportId], { date: { date_from: fecha_desde, date_to: fecha_hasta, filter: "custom" } }],
+                    args: [[targetReportId], {
+                        date: { date_from: fecha_desde, date_to: fecha_hasta, filter: "custom" },
+                        ar_vat_book_tax_types_available: tipo
+                    }],
                     kwargs: { context }
                 }
             }, { headers });
 
-            const options = optsRes.data.result;
+            if (optsRes.data.error) {
+                throw new Error(`get_options falló: ${optsRes.data.error.data?.message || JSON.stringify(optsRes.data.error)}`);
+            }
 
-            // 2. Obtener la acción de descarga (trae los options ya preparados para export_vat_book)
+            const options = optsRes.data.result;
+            if (options && Array.isArray(options.tax_types)) {
+                options.tax_types.forEach(t => { t.selected = (t.id === tipo); });
+            }
+
+            // 2. Obtener la acción de descarga
             const exportRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
                 jsonrpc: "2.0",
                 method: "call",
@@ -631,54 +637,69 @@ app.post('/mcp', async (req, res) => {
                 }
             }, { headers });
 
+            if (exportRes.data.error) {
+                throw new Error(`export_file falló: ${exportRes.data.error.data?.message || JSON.stringify(exportRes.data.error)}`);
+            }
+
             const action = exportRes.data.result;
             const finalOptions = action?.data?.options
                 ? (typeof action.data.options === "string" ? JSON.parse(action.data.options) : action.data.options)
                 : options;
 
-            // 3. Llamar directo por RPC al método export_vat_book del modelo account.report
-            const directRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
-                jsonrpc: "2.0",
-                method: "call",
-                params: {
-                    model: "account.report",
-                    method: "export_vat_book",
-                    args: [[targetReportId], finalOptions],
-                    kwargs: { context }
-                }
-            }, { headers });
+            // 3A. Intentar vía handler oficial de Odoo 18 (l10n_ar.tax.report.handler)
+            for (const modeloRpc of ["l10n_ar.tax.report.handler", "account.report"]) {
+                try {
+                    const directRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
+                        jsonrpc: "2.0",
+                        method: "call",
+                        params: {
+                            model: modeloRpc,
+                            method: "export_vat_book",
+                            args: modeloRpc === "l10n_ar.tax.report.handler" ? [[], finalOptions] : [[targetReportId], finalOptions],
+                            kwargs: { context }
+                        }
+                    }, { headers });
 
-            const fileInfo = directRes.data.result;
-            if (fileInfo && fileInfo.file_content) {
-                const base64Zip = Buffer.isBuffer(fileInfo.file_content)
-                    ? fileInfo.file_content.toString('base64')
-                    : String(fileInfo.file_content);
-
-                return res.json({
-                    jsonrpc: "2.0",
-                    id,
-                    result: {
-                        content: [{
-                            type: "text",
-                            text: JSON.stringify({
-                                file_name: fileInfo.file_name || `libro_iva_${fecha_desde}_${fecha_hasta}.zip`,
-                                file_type: fileInfo.file_type || "zip",
-                                base64_zip: base64Zip
-                            })
-                        }]
+                    if (directRes.data.error) {
+                        errores.push(`${modeloRpc}.export_vat_book: ${directRes.data.error.data?.message || directRes.data.error.message}`);
+                        continue;
                     }
-                });
+
+                    const fileInfo = directRes.data.result;
+                    if (fileInfo && fileInfo.file_content) {
+                        const base64Zip = Buffer.isBuffer(fileInfo.file_content)
+                            ? fileInfo.file_content.toString('base64')
+                            : String(fileInfo.file_content);
+
+                        return res.json({
+                            jsonrpc: "2.0",
+                            id,
+                            result: {
+                                content: [{
+                                    type: "text",
+                                    text: JSON.stringify({
+                                        file_name: fileInfo.file_name || `libro_iva_${fecha_desde}_${fecha_hasta}.zip`,
+                                        file_type: fileInfo.file_type || "zip",
+                                        base64_zip: base64Zip
+                                    })
+                                }]
+                            }
+                        });
+                    }
+                } catch (rpcErr) {
+                    errores.push(`${modeloRpc} exception: ${rpcErr.message}`);
+                }
             }
 
-            // 4. Fallback HTTP multipart/form-data contra /account_reports
+            // 3B. Fallback HTTP multipart/form-data contra /account_reports
             const webRes = await axios.get(`${ODOO_URL}/web`, { headers });
             const csrfMatch = String(webRes.data).match(/csrf_token["']?\s*[:=]\s*["']([^"']+)["']/);
             const csrfToken = csrfMatch ? csrfMatch[1] : "";
 
             const form = new FormData();
-            form.append("model", "account.report");
+            form.append("model", action?.data?.model || "account.report");
             form.append("options", JSON.stringify(finalOptions));
-            form.append("output_format", "export_vat_book");
+            form.append("output_format", action?.data?.output_format || "export_vat_book");
             if (csrfToken) form.append("csrf_token", csrfToken);
 
             const downloadRes = await axios.post(`${ODOO_URL}/account_reports`, form, {
@@ -707,11 +728,14 @@ app.post('/mcp', async (req, res) => {
             });
         } catch (err) {
             let detalle = err.message;
+            if (errores.length > 0) {
+                detalle += ` | Intentos previos: ${errores.join(" || ")}`;
+            }
             if (err.response?.data) {
                 const raw = Buffer.isBuffer(err.response.data)
                     ? err.response.data.toString('utf8')
                     : JSON.stringify(err.response.data);
-                detalle += ` | Detalle Odoo (${err.response.status}): ${raw.slice(0, 1200)}`;
+                detalle += ` | Detalle Odoo (${err.response.status}): ${raw.slice(0, 1500)}`;
             }
             return res.json({
                 jsonrpc: "2.0",

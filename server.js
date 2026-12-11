@@ -397,8 +397,6 @@ const PORT = process.env.PORT || 10000;
 app.listen(PORT, () => console.log(`Servidor en puerto ${PORT}`));
 
 
-const PORT = process.env.PORT || 10000;
-app.listen(PORT, () => console.log(`Servidor en puerto ${PORT}`));
 
 // -------------------------------------------------------------------
 // 7. ENDPOINT MCP PARA CODEX (SOLO LECTURA + EXPORTACIÓN LIBRO IVA AR)

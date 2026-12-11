@@ -429,7 +429,7 @@ app.post('/mcp', async (req, res) => {
             result: {
                 protocolVersion: "2024-11-05",
                 capabilities: { tools: {} },
-                serverInfo: { name: "xfish-odoo-mcp", version: "1.5.0" }
+                serverInfo: { name: "xfish-odoo-mcp", version: "1.6.0" }
             }
         });
     }
@@ -601,18 +601,20 @@ app.post('/mcp', async (req, res) => {
                 targetReportId = report.id;
             }
 
-            // 1. Obtener opciones del reporte con el filtro de fecha y tipo (sale / purchase)
+            // 1. Obtener las opciones base nativas de Odoo sin argumentos extra que rompan el tipo
             const optsRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
                 jsonrpc: "2.0",
                 method: "call",
                 params: {
                     model: "account.report",
                     method: "get_options",
-                    args: [[targetReportId], {
-                        date: { date_from: fecha_desde, date_to: fecha_hasta, filter: "custom" },
-                        ar_vat_book_tax_types_available: tipo
-                    }],
-                    kwargs: { context }
+                    args: [[targetReportId]],
+                    kwargs: {
+                        previous_options: {
+                            date: { date_from: fecha_desde, date_to: fecha_hasta, filter: "custom" }
+                        },
+                        context
+                    }
                 }
             }, { headers });
 
@@ -621,8 +623,16 @@ app.post('/mcp', async (req, res) => {
             }
 
             const options = optsRes.data.result;
+            // Ajustar filtro de ventas/compras sobre la estructura real que devolvió Odoo
+            if (options && Array.isArray(options.ar_vat_book_tax_types_available)) {
+                options.ar_vat_book_tax_types_available.forEach(t => {
+                    t.selected = (t.id === tipo);
+                });
+            }
             if (options && Array.isArray(options.tax_types)) {
-                options.tax_types.forEach(t => { t.selected = (t.id === tipo); });
+                options.tax_types.forEach(t => {
+                    t.selected = (t.id === tipo);
+                });
             }
 
             // 2. Obtener la acción de descarga

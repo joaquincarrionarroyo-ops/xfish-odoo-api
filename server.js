@@ -429,7 +429,7 @@ app.post('/mcp', async (req, res) => {
             result: {
                 protocolVersion: "2024-11-05",
                 capabilities: { tools: {} },
-                serverInfo: { name: "xfish-odoo-mcp", version: "1.6.0" }
+                serverInfo: { name: "xfish-odoo-mcp", version: "1.7.0" }
             }
         });
     }
@@ -601,7 +601,7 @@ app.post('/mcp', async (req, res) => {
                 targetReportId = report.id;
             }
 
-            // 1. Obtener las opciones base nativas de Odoo sin argumentos extra que rompan el tipo
+            // 1. Obtener opciones nativas de Odoo
             const optsRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
                 jsonrpc: "2.0",
                 method: "call",
@@ -623,7 +623,6 @@ app.post('/mcp', async (req, res) => {
             }
 
             const options = optsRes.data.result;
-            // Ajustar filtro de ventas/compras sobre la estructura real que devolvió Odoo
             if (options && Array.isArray(options.ar_vat_book_tax_types_available)) {
                 options.ar_vat_book_tax_types_available.forEach(t => {
                     t.selected = (t.id === tipo);
@@ -635,7 +634,7 @@ app.post('/mcp', async (req, res) => {
                 });
             }
 
-            // 2. Obtener la acción de descarga
+            // 2. Ejecutar export_file para obtener la acción exacta de Odoo
             const exportRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
                 jsonrpc: "2.0",
                 method: "call",
@@ -652,26 +651,28 @@ app.post('/mcp', async (req, res) => {
             }
 
             const action = exportRes.data.result;
+            const outputFormat = action?.data?.output_format || "export_vat_book";
             const finalOptions = action?.data?.options
                 ? (typeof action.data.options === "string" ? JSON.parse(action.data.options) : action.data.options)
                 : options;
 
-            // 3A. Intentar vía handler oficial de Odoo 18 (l10n_ar.tax.report.handler)
-            for (const modeloRpc of ["l10n_ar.tax.report.handler", "account.report"]) {
+            // 3A. Intentar vía RPC usando el nombre real de outputFormat (ej. export_ar_vat_book)
+            const metodosRpc = [...new Set([outputFormat, "export_ar_vat_book", "export_vat_book"])];
+            for (const metodoRpc of metodosRpc) {
                 try {
                     const directRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
                         jsonrpc: "2.0",
                         method: "call",
                         params: {
-                            model: modeloRpc,
-                            method: "export_vat_book",
-                            args: modeloRpc === "l10n_ar.tax.report.handler" ? [[], finalOptions] : [[targetReportId], finalOptions],
+                            model: "l10n_ar.tax.report.handler",
+                            method: metodoRpc,
+                            args: [[], finalOptions],
                             kwargs: { context }
                         }
                     }, { headers });
 
                     if (directRes.data.error) {
-                        errores.push(`${modeloRpc}.export_vat_book: ${directRes.data.error.data?.message || directRes.data.error.message}`);
+                        errores.push(`handler.${metodoRpc}: ${directRes.data.error.data?.message || directRes.data.error.message}`);
                         continue;
                     }
 
@@ -697,19 +698,28 @@ app.post('/mcp', async (req, res) => {
                         });
                     }
                 } catch (rpcErr) {
-                    errores.push(`${modeloRpc} exception: ${rpcErr.message}`);
+                    errores.push(`handler.${metodoRpc} exception: ${rpcErr.message}`);
                 }
             }
 
-            // 3B. Fallback HTTP multipart/form-data contra /account_reports
-            const webRes = await axios.get(`${ODOO_URL}/web`, { headers });
-            const csrfMatch = String(webRes.data).match(/csrf_token["']?\s*[:=]\s*["']([^"']+)["']/);
-            const csrfToken = csrfMatch ? csrfMatch[1] : "";
+            // 3B. Fallback HTTP contra /account_reports con token CSRF extraído de la sesión
+            const sessionInfoRes = await axios.post(`${ODOO_URL}/web/session/get_session_info`, {
+                jsonrpc: "2.0",
+                method: "call",
+                params: {}
+            }, { headers });
+
+            let csrfToken = sessionInfoRes.data?.result?.csrf_token || "";
+            if (!csrfToken) {
+                const webRes = await axios.get(`${ODOO_URL}/web`, { headers });
+                const csrfMatch = String(webRes.data).match(/csrf_token["']?\s*[:=]\s*["']([^"']+)["']/);
+                csrfToken = csrfMatch ? csrfMatch[1] : "";
+            }
 
             const form = new FormData();
             form.append("model", action?.data?.model || "account.report");
-            form.append("options", JSON.stringify(finalOptions));
-            form.append("output_format", action?.data?.output_format || "export_vat_book");
+            form.append("options", typeof action?.data?.options === "string" ? action.data.options : JSON.stringify(finalOptions));
+            form.append("output_format", outputFormat);
             if (csrfToken) form.append("csrf_token", csrfToken);
 
             const downloadRes = await axios.post(`${ODOO_URL}/account_reports`, form, {
@@ -737,15 +747,14 @@ app.post('/mcp', async (req, res) => {
                 }
             });
         } catch (err) {
-            let detalle = err.message;
-            if (errores.length > 0) {
-                detalle += ` | Intentos previos: ${errores.join(" || ")}`;
-            }
+            let detalle = `action_output_format=${errores.join(" || ")} | ${err.message}`;
             if (err.response?.data) {
                 const raw = Buffer.isBuffer(err.response.data)
                     ? err.response.data.toString('utf8')
                     : JSON.stringify(err.response.data);
-                detalle += ` | Detalle Odoo (${err.response.status}): ${raw.slice(0, 1500)}`;
+                // Limpiar HTML y tomar el final donde Odoo imprime el Traceback de Python
+                const textoLimpio = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+                detalle += ` | Traceback Odoo (${err.response.status}): ${textoLimpio.slice(-1800)}`;
             }
             return res.json({
                 jsonrpc: "2.0",

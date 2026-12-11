@@ -396,6 +396,10 @@ app.post('/api/crm-responder', async (req, res) => {
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, () => console.log(`Servidor en puerto ${PORT}`));
 
+
+const PORT = process.env.PORT || 10000;
+app.listen(PORT, () => console.log(`Servidor en puerto ${PORT}`));
+
 // -------------------------------------------------------------------
 // 7. ENDPOINT MCP PARA CODEX (SOLO LECTURA + EXPORTACIÓN LIBRO IVA AR)
 // -------------------------------------------------------------------
@@ -430,7 +434,6 @@ async function autenticarOdoo(apiKey) {
 app.post('/mcp', async (req, res) => {
     const { id, method, params } = req.body || {};
 
-    // 1. Handshake inicial de MCP
     if (method === 'initialize') {
         return res.json({
             jsonrpc: "2.0",
@@ -447,7 +450,6 @@ app.post('/mcp', async (req, res) => {
         return res.status(200).end();
     }
 
-    // 2. Lista de herramientas expuestas a Codex
     if (method === 'tools/list') {
         return res.json({
             jsonrpc: "2.0",
@@ -516,7 +518,6 @@ app.post('/mcp', async (req, res) => {
         });
     }
 
-    // 3A. Ejecución de consultas de solo lectura
     if (method === 'tools/call' && params?.name === 'query_odoo') {
         try {
             const ODOO_API_KEY = req.headers['x-odoo-password'];
@@ -568,7 +569,6 @@ app.post('/mcp', async (req, res) => {
         }
     }
 
-    // 3B. Ejecución de exportación del ZIP del Libro IVA / CITI (AR)
     if (method === 'tools/call' && params?.name === 'exportar_libro_iva') {
         try {
             const ODOO_API_KEY = req.headers['x-odoo-password'];

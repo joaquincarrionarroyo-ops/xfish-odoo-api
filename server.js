@@ -395,3 +395,129 @@ app.post('/api/crm-responder', async (req, res) => {
 
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, () => console.log(`Servidor en puerto ${PORT}`));
+
+// -------------------------------------------------------------------
+// 7. ENDPOINT MCP PARA COMPLEMENTOS DE CHATGPT PLUS (SOLO LECTURA)
+// -------------------------------------------------------------------
+const MODELOS_PERMITIDOS_GPT = new Set([
+    "sale.order", "sale.order.line",
+    "account.move", "account.move.line",
+    "purchase.order", "purchase.order.line",
+    "product.product", "product.template",
+    "stock.quant", "stock.picking",
+    "res.partner", "res.users", "crm.team", "crm.lead"
+]);
+
+app.post('/mcp', async (req, res) => {
+    const { id, method, params } = req.body || {};
+
+    // 1. Handshake inicial de MCP
+    if (method === 'initialize') {
+        return res.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+                protocolVersion: "2024-11-05",
+                capabilities: { tools: {} },
+                serverInfo: { name: "xfish-odoo-mcp", version: "1.0.0" }
+            }
+        });
+    }
+
+    if (method === 'notifications/initialized') {
+        return res.status(200).end();
+    }
+
+    // 2. Lista de herramientas que ve ChatGPT
+    if (method === 'tools/list') {
+        return res.json({
+            jsonrpc: "2.0",
+            id,
+            result: {
+                tools: [{
+                    name: "query_odoo",
+                    description: "Consulta registros o totales agrupados en Odoo 18 (solo lectura). Usar read_group para sumar ventas o agrupar por vendedor/empresa, y search_read para listar registros.",
+                    inputSchema: {
+                        type: "object",
+                        required: ["model"],
+                        properties: {
+                            model: { type: "string", description: "Ej: sale.order, sale.order.line, account.move, product.product, stock.quant, res.partner, crm.lead" },
+                            odoo_method: { type: "string", enum: ["search_read", "read_group"], default: "search_read" },
+                            domain: { type: "array", items: {}, description: "Filtro Odoo, ej: [['state','in',['sale','done']],['date_order','>=','2026-12-01']]" },
+                            fields: { type: "array", items: { type: "string" }, description: "Campos a traer o sumar" },
+                            groupby: { type: "array", items: { type: "string" }, description: "Solo para read_group, ej: ['user_id'] o ['company_id']" },
+                            limit: { type: "integer", default: 50 },
+                            order: { type: "string", description: "Ej: date_order desc" }
+                        }
+                    }
+                }]
+            }
+        });
+    }
+
+    // 3. Ejecución de la consulta contra Odoo
+    if (method === 'tools/call' && params?.name === 'query_odoo') {
+        try {
+            const ODOO_API_KEY = req.headers['x-odoo-password'];
+            if (!ODOO_API_KEY) {
+                return res.json({ jsonrpc: "2.0", id, error: { code: -32001, message: "Falta header x-odoo-password" } });
+            }
+
+            const {
+                model,
+                odoo_method = "search_read",
+                domain = [],
+                fields = ["name"],
+                groupby = [],
+                limit = 50,
+                order
+            } = params.arguments || {};
+
+            if (!MODELOS_PERMITIDOS_GPT.has(model)) {
+                return res.json({ jsonrpc: "2.0", id, error: { code: -32602, message: `Modelo '${model}' no permitido` } });
+            }
+
+            const authRes = await axios.post(`${ODOO_URL}/web/session/authenticate`, {
+                jsonrpc: "2.0",
+                method: "call",
+                params: { db: ODOO_DB, login: ODOO_USER, password: ODOO_API_KEY }
+            });
+
+            let sessionId = null;
+            if (authRes.headers['set-cookie']) {
+                const c = authRes.headers['set-cookie'].find(c => c.startsWith('session_id='));
+                if (c) sessionId = c.split(';')[0].split('=')[1];
+            }
+            if (!sessionId && authRes.data.result?.session_id) sessionId = authRes.data.result.session_id;
+
+            const rpcPayload = odoo_method === "read_group"
+                ? { jsonrpc: "2.0", method: "call", params: { model, method: "read_group", args: [domain, fields, groupby], kwargs: { lazy: false } } }
+                : { jsonrpc: "2.0", method: "call", params: { model, method: "search_read", args: [domain], kwargs: { fields, limit: Math.min(Number(limit) || 50, 200), ...(order ? { order } : {}) } } };
+
+            const odooRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, rpcPayload, {
+                headers: { 'Cookie': `session_id=${sessionId}` }
+            });
+
+            if (odooRes.data.error) {
+                return res.json({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { content: [{ type: "text", text: `Error Odoo: ${odooRes.data.error.data?.message || "Consulta inválida"}` }], isError: true }
+                });
+            }
+
+            const records = odooRes.data.result || [];
+            return res.json({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                    content: [{ type: "text", text: JSON.stringify({ count: records.length, records }) }]
+                }
+            });
+        } catch (err) {
+            return res.json({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message } });
+        }
+    }
+
+    return res.status(400).json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Método no soportado" } });
+});

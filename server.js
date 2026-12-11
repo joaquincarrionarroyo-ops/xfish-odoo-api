@@ -398,7 +398,8 @@ const MODELOS_PERMITIDOS_GPT = new Set([
     "product.product", "product.template",
     "stock.quant", "stock.picking",
     "res.partner", "res.users", "crm.team", "crm.lead",
-    "ir.attachment", "account.report", "res.company"
+    "ir.attachment", "account.report", "res.company",
+    "l10n_latam.document.type", "account.tax"
 ]);
 
 async function autenticarOdoo(apiKey) {
@@ -419,6 +420,278 @@ async function autenticarOdoo(apiKey) {
     return sessionId;
 }
 
+// Helper: arma un ZIP válido (Store, sin dependencias externas) con los TXT
+function crearZipBuffer(archivos) {
+    const crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        crcTable[i] = c >>> 0;
+    }
+    const crc32 = (buf) => {
+        let crc = 0xFFFFFFFF;
+        for (let i = 0; i < buf.length; i++) crc = crcTable[(crc ^ buf[i]) & 0xFF] ^ (crc >>> 8);
+        return (crc ^ 0xFFFFFFFF) >>> 0;
+    };
+
+    const localHeaders = [];
+    const centralHeaders = [];
+    let offset = 0;
+
+    for (const file of archivos) {
+        const nameBuf = Buffer.from(file.name, 'utf8');
+        const dataBuf = Buffer.from(file.content, 'latin1');
+        const crc = crc32(dataBuf);
+
+        const local = Buffer.alloc(30);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt16LE(20, 4);
+        local.writeUInt16LE(0, 6);
+        local.writeUInt16LE(0, 8);
+        local.writeUInt16LE(0, 10);
+        local.writeUInt16LE(0, 12);
+        local.writeUInt32LE(crc, 14);
+        local.writeUInt32LE(dataBuf.length, 18);
+        local.writeUInt32LE(dataBuf.length, 22);
+        local.writeUInt16LE(nameBuf.length, 26);
+        local.writeUInt16LE(0, 28);
+
+        localHeaders.push(local, nameBuf, dataBuf);
+
+        const central = Buffer.alloc(46);
+        central.writeUInt32LE(0x02014b50, 0);
+        central.writeUInt16LE(20, 4);
+        central.writeUInt16LE(20, 6);
+        central.writeUInt16LE(0, 8);
+        central.writeUInt16LE(0, 10);
+        central.writeUInt16LE(0, 12);
+        central.writeUInt16LE(0, 14);
+        central.writeUInt32LE(crc, 16);
+        central.writeUInt32LE(dataBuf.length, 20);
+        central.writeUInt32LE(dataBuf.length, 24);
+        central.writeUInt16LE(nameBuf.length, 28);
+        central.writeUInt16LE(0, 30);
+        central.writeUInt16LE(0, 32);
+        central.writeUInt16LE(0, 34);
+        central.writeUInt16LE(0, 36);
+        central.writeUInt32LE(0, 38);
+        central.writeUInt32LE(offset, 42);
+
+        centralHeaders.push(central, nameBuf);
+        offset += 30 + nameBuf.length + dataBuf.length;
+    }
+
+    const centralDirBuf = Buffer.concat(centralHeaders);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(archivos.length, 8);
+    eocd.writeUInt16LE(archivos.length, 10);
+    eocd.writeUInt32LE(centralDirBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    eocd.writeUInt16LE(0, 20);
+
+    return Buffer.concat([...localHeaders, centralDirBuf, eocd]);
+}
+
+// Helper: genera los 2 TXT oficiales de AFIP (Libro IVA Digital / CITI Ventas) directo desde account.move
+async function generarCitiVentasDesdeAsientos(headers, context, fecha_desde, fecha_hasta, company_id) {
+    const domain = [
+        ["state", "=", "posted"],
+        ["move_type", "in", ["out_invoice", "out_refund"]],
+        ["invoice_date", ">=", fecha_desde],
+        ["invoice_date", "<=", fecha_hasta]
+    ];
+    if (company_id) domain.push(["company_id", "=", Number(company_id)]);
+
+    const movesRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
+        jsonrpc: "2.0",
+        method: "call",
+        params: {
+            model: "account.move",
+            method: "search_read",
+            args: [domain],
+            kwargs: {
+                fields: [
+                    "id", "name", "invoice_date", "move_type", "partner_id",
+                    "l10n_latam_document_type_id", "l10n_latam_document_number",
+                    "amount_untaxed", "amount_tax", "amount_total",
+                    "currency_id", "invoice_line_ids"
+                ],
+                order: "invoice_date asc, id asc",
+                limit: 2000,
+                context
+            }
+        }
+    }, { headers });
+
+    const moves = movesRes.data.result || [];
+    const partnerIds = [...new Set(moves.filter(m => m.partner_id).map(m => m.partner_id[0]))];
+    const docTypeIds = [...new Set(moves.filter(m => m.l10n_latam_document_type_id).map(m => m.l10n_latam_document_type_id[0]))];
+    const moveIds = moves.map(m => m.id);
+
+    const [partnersRes, docTypesRes, linesRes] = await Promise.all([
+        partnerIds.length ? axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
+            jsonrpc: "2.0", method: "call",
+            params: { model: "res.partner", method: "read", args: [partnerIds, ["name", "vat", "l10n_latam_identification_type_id"]], kwargs: { context } }
+        }, { headers }) : Promise.resolve({ data: { result: [] } }),
+        docTypeIds.length ? axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
+            jsonrpc: "2.0", method: "call",
+            params: { model: "l10n_latam.document.type", method: "read", args: [docTypeIds, ["code", "name"]], kwargs: { context } }
+        }, { headers }) : Promise.resolve({ data: { result: [] } }),
+        moveIds.length ? axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
+            jsonrpc: "2.0", method: "call",
+            params: {
+                model: "account.move.line", method: "search_read",
+                args: [[["move_id", "in", moveIds], ["display_type", "in", ["product", "tax"]]]],
+                kwargs: { fields: ["move_id", "display_type", "price_subtotal", "balance", "tax_ids", "tax_line_id"], limit: 10000, context }
+            }
+        }, { headers }) : Promise.resolve({ data: { result: [] } })
+    ]);
+
+    const partnersMap = {};
+    (partnersRes.data.result || []).forEach(p => { partnersMap[p.id] = p; });
+
+    const docTypesMap = {};
+    (docTypesRes.data.result || []).forEach(d => { docTypesMap[d.id] = String(d.code || "001").padStart(3, "0"); });
+
+    // Obtener alícuotas de impuestos
+    const allLines = linesRes.data.result || [];
+    const taxIds = new Set();
+    allLines.forEach(l => {
+        if (l.tax_line_id) taxIds.add(l.tax_line_id[0]);
+        (l.tax_ids || []).forEach(tid => taxIds.add(tid));
+    });
+
+    const taxesMap = {};
+    if (taxIds.size > 0) {
+        const taxesRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
+            jsonrpc: "2.0", method: "call",
+            params: { model: "account.tax", method: "read", args: [[...taxIds], ["amount", "l10n_ar_vat_afip_code", "name"]], kwargs: { context } }
+        }, { headers });
+        (taxesRes.data.result || []).forEach(t => { taxesMap[t.id] = t; });
+    }
+
+    const fmtNum = (val, len) => {
+        const cents = Math.round(Math.abs(Number(val || 0)) * 100);
+        return String(cents).padStart(len, "0").slice(-len);
+    };
+    const fmtStr = (str, len) => String(str || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^\x20-\x7E]/g, " ").padEnd(len, " ").slice(0, len);
+
+    const cbteLines = [];
+    const alicLines = [];
+    const advertencias = [];
+
+    for (const m of moves) {
+        const fecha = String(m.invoice_date || fecha_desde).replace(/-/g, "");
+        const tipoCbte = m.l10n_latam_document_type_id ? (docTypesMap[m.l10n_latam_document_type_id[0]] || "001") : "001";
+        const rawNum = String(m.l10n_latam_document_number || m.name || "").replace(/\D/g, "");
+        const pv = rawNum.length >= 12 ? rawNum.slice(-13, -8).padStart(5, "0") : (rawNum.slice(0, -8) || "1").padStart(5, "0");
+        const nro = (rawNum.slice(-8) || "1").padStart(20, "0");
+
+        const partner = m.partner_id ? partnersMap[m.partner_id[0]] : null;
+        const vatDigits = String(partner?.vat || "").replace(/\D/g, "");
+        let codDoc = "99";
+        let nroDoc = "0".repeat(20);
+        if (vatDigits.length === 11) {
+            codDoc = "80"; // CUIT
+            nroDoc = vatDigits.padStart(20, "0");
+        } else if (vatDigits.length >= 7 && vatDigits.length <= 8) {
+            codDoc = "96"; // DNI
+            nroDoc = vatDigits.padStart(20, "0");
+        } else if (Number(m.amount_total) >= 100000) {
+            advertencias.push(`Comprobante ${m.name} sin CUIT/DNI válido (${partner?.name || "Sin cliente"})`);
+        }
+
+        const nombreCliente = fmtStr(partner?.name || "CONSUMIDOR FINAL", 30);
+
+        // Agrupar alícuotas por comprobante
+        const moveLines = allLines.filter(l => l.move_id && l.move_id[0] === m.id);
+        const taxLines = moveLines.filter(l => l.display_type === "tax" && l.tax_line_id);
+        const prodLines = moveLines.filter(l => l.display_type === "product");
+
+        const alicPorCodigo = {};
+        for (const tl of taxLines) {
+            const tax = taxesMap[tl.tax_line_id[0]];
+            if (!tax) continue;
+            const afipCode = String(tax.l10n_ar_vat_afip_code || (tax.amount === 21 ? "5" : tax.amount === 10.5 ? "4" : tax.amount === 27 ? "6" : "3")).padStart(4, "0");
+            const imp = Math.abs(Number(tl.balance || 0));
+            const netoBase = prodLines
+                .filter(pl => (pl.tax_ids || []).includes(tax.id))
+                .reduce((acc, pl) => acc + Math.abs(Number(pl.price_subtotal || 0)), 0);
+
+            if (!alicPorCodigo[afipCode]) alicPorCodigo[afipCode] = { neto: 0, impuesto: 0 };
+            alicPorCodigo[afipCode].neto += netoBase || (tax.amount > 0 ? imp / (tax.amount / 100) : 0);
+            alicPorCodigo[afipCode].impuesto += imp;
+        }
+
+        // Si es exento / no gravado (0 alícuotas de IVA)
+        const codigosAlic = Object.keys(alicPorCodigo);
+        if (codigosAlic.length === 0) {
+            alicPorCodigo["0003"] = { neto: Math.abs(Number(m.amount_untaxed || 0)), impuesto: 0 };
+        }
+
+        const listaAlic = Object.entries(alicPorCodigo);
+        for (const [codAlic, vals] of listaAlic) {
+            alicLines.push(
+                tipoCbte +
+                pv +
+                nro +
+                fmtNum(vals.neto, 15) +
+                codAlic +
+                fmtNum(vals.impuesto, 15)
+            );
+        }
+
+        const totalImpuesto = Object.values(alicPorCodigo).reduce((a, b) => a + b.impuesto, 0);
+        const impExento = totalImpuesto === 0 ? Math.abs(Number(m.amount_untaxed || 0)) : 0;
+
+        // Registro de 266 caracteres exactos de REGINFO_CV_VENTAS_CBTE
+        cbteLines.push(
+            fecha +                                   // 1-8: Fecha comprobante (8)
+            tipoCbte +                                // 9-11: Tipo comprobante (3)
+            pv +                                      // 12-16: Punto de venta (5)
+            nro +                                     // 17-36: Número comprobante (20)
+            nro +                                     // 37-56: Número comprobante hasta (20)
+            codDoc +                                  // 57-58: Código documento comprador (2)
+            nroDoc +                                  // 59-78: Número identificación comprador (20)
+            nombreCliente +                           // 79-108: Apellido y nombre comprador (30)
+            fmtNum(m.amount_total, 15) +              // 109-123: Importe total operación (15)
+            fmtNum(0, 15) +                           // 124-138: No gravado (15)
+            fmtNum(0, 15) +                           // 139-153: Percepción a no categorizados (15)
+            fmtNum(impExento, 15) +                   // 154-168: Operaciones exentas (15)
+            fmtNum(0, 15) +                           // 169-183: Percepciones impuestos nacionales (15)
+            fmtNum(0, 15) +                           // 184-198: Percepciones IIBB (15)
+            fmtNum(0, 15) +                           // 199-213: Percepciones impuestos municipales (15)
+            fmtNum(0, 15) +                           // 214-228: Impuestos internos (15)
+            "PES" +                                   // 229-231: Código moneda (3)
+            "0001000000" +                            // 232-241: Tipo de cambio (10)
+            String(listaAlic.length) +                // 242: Cantidad alícuotas IVA (1)
+            (impExento > 0 ? "E" : "0") +             // 243: Código operación (1)
+            fmtNum(0, 15) +                           // 244-258: Otros tributos (15)
+            fecha                                     // 259-266: Fecha vencimiento pago (8)
+        );
+    }
+
+    const txtCbte = cbteLines.join("\r\n") + (cbteLines.length ? "\r\n" : "");
+    const txtAlic = alicLines.join("\r\n") + (alicLines.length ? "\r\n" : "");
+    const zipBuffer = crearZipBuffer([
+        { name: "REGINFO_CV_VENTAS_CBTE.txt", content: txtCbte },
+        { name: "REGINFO_CV_VENTAS_ALICUOTAS.txt", content: txtAlic }
+    ]);
+
+    return {
+        file_name: `Libro_IVA_Ventas_${fecha_desde}_${fecha_hasta}.zip`,
+        file_type: "application/zip",
+        base64_zip: zipBuffer.toString("base64"),
+        comprobantes_procesados: moves.length,
+        advertencias,
+        txt_cbte_preview: txtCbte.slice(0, 1000),
+        txt_alic_preview: txtAlic.slice(0, 1000)
+    };
+}
+
 app.post('/mcp', async (req, res) => {
     const { id, method, params } = req.body || {};
 
@@ -429,7 +702,7 @@ app.post('/mcp', async (req, res) => {
             result: {
                 protocolVersion: "2024-11-05",
                 capabilities: { tools: {} },
-                serverInfo: { name: "xfish-odoo-mcp", version: "1.7.0" }
+                serverInfo: { name: "xfish-odoo-mcp", version: "2.0.0" }
             }
         });
     }
@@ -453,7 +726,7 @@ app.post('/mcp', async (req, res) => {
                             properties: {
                                 model: {
                                     type: "string",
-                                    description: "Ej: sale.order, sale.order.line, account.move, product.product, stock.quant, res.partner, crm.lead, ir.attachment, account.report, res.company"
+                                    description: "Ej: sale.order, sale.order.line, account.move, account.move.line, product.product, stock.quant, res.partner, crm.lead, ir.attachment, account.report, res.company"
                                 },
                                 odoo_method: {
                                     type: "string",
@@ -488,7 +761,7 @@ app.post('/mcp', async (req, res) => {
                     },
                     {
                         name: "exportar_libro_iva",
-                        description: "Genera y descarga el ZIP del Libro IVA Digital / CITI argentino desde Odoo 18 para un rango de fechas y tipo (ventas o compras).",
+                        description: "Genera y descarga el ZIP del Libro IVA Digital / CITI argentino (con los TXT de Comprobantes y Alícuotas) desde Odoo 18 para un rango de fechas y compañía.",
                         inputSchema: {
                             type: "object",
                             required: ["fecha_desde", "fecha_hasta"],
@@ -558,7 +831,6 @@ app.post('/mcp', async (req, res) => {
     }
 
     if (method === 'tools/call' && params?.name === 'exportar_libro_iva') {
-        const errores = [];
         try {
             const ODOO_API_KEY = req.headers['x-odoo-password'];
             if (!ODOO_API_KEY) {
@@ -570,196 +842,106 @@ app.post('/mcp', async (req, res) => {
             const headers = { 'Cookie': `session_id=${sessionId}` };
             const context = company_id ? { allowed_company_ids: [Number(company_id)] } : {};
 
-            let targetReportId = report_id ? Number(report_id) : null;
-
-            if (!targetReportId) {
-                const repRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
+            // Intento 1: descarga nativa del reporte de Odoo
+            try {
+                const targetReportId = report_id ? Number(report_id) : 23;
+                const optsRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
                     jsonrpc: "2.0",
                     method: "call",
                     params: {
                         model: "account.report",
-                        method: "search_read",
-                        args: [["|", ["name", "ilike", "VAT book"], ["name", "ilike", "Libro de IVA"]]],
-                        kwargs: { fields: ["id", "name"], limit: 10, context }
+                        method: "get_options",
+                        args: [[targetReportId]],
+                        kwargs: {
+                            previous_options: { date: { date_from: fecha_desde, date_to: fecha_hasta, filter: "custom" } },
+                            context
+                        }
                     }
                 }, { headers });
 
-                const reportes = repRes.data.result || [];
-                const report = reportes.find(r =>
-                    tipo === "purchase"
-                        ? /compra|purchase/i.test(r.name)
-                        : /venta|sale/i.test(r.name)
-                ) || reportes[0];
+                const options = optsRes.data.result;
+                if (options && Array.isArray(options.ar_vat_book_tax_types_available)) {
+                    options.ar_vat_book_tax_types_available.forEach(t => { t.selected = (t.id === tipo); });
+                }
 
-                if (!report) {
+                const exportRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
+                    jsonrpc: "2.0",
+                    method: "call",
+                    params: {
+                        model: "account.report",
+                        method: "export_file",
+                        args: [[targetReportId], options, "export_vat_book"],
+                        kwargs: { context }
+                    }
+                }, { headers });
+
+                const action = exportRes.data.result;
+                if (action?.data) {
+                    const sessionInfoRes = await axios.post(`${ODOO_URL}/web/session/get_session_info`, {
+                        jsonrpc: "2.0", method: "call", params: {}
+                    }, { headers });
+                    const csrfToken = sessionInfoRes.data?.result?.csrf_token || "";
+
+                    const form = new FormData();
+                    form.append("model", action.data.model || "account.report");
+                    form.append("options", typeof action.data.options === "string" ? action.data.options : JSON.stringify(action.data.options));
+                    form.append("output_format", action.data.output_format || "export_vat_book");
+                    if (csrfToken) form.append("csrf_token", csrfToken);
+
+                    const downloadRes = await axios.post(`${ODOO_URL}/account_reports`, form, {
+                        headers,
+                        responseType: 'arraybuffer'
+                    });
+
+                    const base64Zip = Buffer.from(downloadRes.data).toString('base64');
                     return res.json({
                         jsonrpc: "2.0",
                         id,
-                        result: { content: [{ type: "text", text: "No se encontró el reporte 'VAT book' / 'Libro de IVA' en account.report." }], isError: true }
+                        result: {
+                            content: [{
+                                type: "text",
+                                text: JSON.stringify({
+                                    origen: "odoo_native",
+                                    file_name: `Libro_IVA_${tipo}_${fecha_desde}_${fecha_hasta}.zip`,
+                                    file_type: "application/zip",
+                                    base64_zip: base64Zip
+                                })
+                            }]
+                        }
                     });
                 }
-                targetReportId = report.id;
+            } catch (nativeErr) {
+                console.log("Descarga nativa /account_reports falló, generando CITI desde asientos:", nativeErr.message);
             }
 
-            // 1. Obtener opciones nativas de Odoo
-            const optsRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
-                jsonrpc: "2.0",
-                method: "call",
-                params: {
-                    model: "account.report",
-                    method: "get_options",
-                    args: [[targetReportId]],
-                    kwargs: {
-                        previous_options: {
-                            date: { date_from: fecha_desde, date_to: fecha_hasta, filter: "custom" }
-                        },
-                        context
+            // Intento 2 (Fallback automático): generar ZIP oficial CITI desde account.move y account.move.line
+            if (tipo === "sale") {
+                const citiResult = await generarCitiVentasDesdeAsientos(headers, context, fecha_desde, fecha_hasta, company_id);
+                return res.json({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                        content: [{
+                            type: "text",
+                            text: JSON.stringify({
+                                origen: "odoo_account_move_citi",
+                                ...citiResult
+                            })
+                        }]
                     }
-                }
-            }, { headers });
-
-            if (optsRes.data.error) {
-                throw new Error(`get_options falló: ${optsRes.data.error.data?.message || JSON.stringify(optsRes.data.error)}`);
-            }
-
-            const options = optsRes.data.result;
-            if (options && Array.isArray(options.ar_vat_book_tax_types_available)) {
-                options.ar_vat_book_tax_types_available.forEach(t => {
-                    t.selected = (t.id === tipo);
                 });
             }
-            if (options && Array.isArray(options.tax_types)) {
-                options.tax_types.forEach(t => {
-                    t.selected = (t.id === tipo);
-                });
-            }
-
-            // 2. Ejecutar export_file para obtener la acción exacta de Odoo
-            const exportRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
-                jsonrpc: "2.0",
-                method: "call",
-                params: {
-                    model: "account.report",
-                    method: "export_file",
-                    args: [[targetReportId], options, "export_vat_book"],
-                    kwargs: { context }
-                }
-            }, { headers });
-
-            if (exportRes.data.error) {
-                throw new Error(`export_file falló: ${exportRes.data.error.data?.message || JSON.stringify(exportRes.data.error)}`);
-            }
-
-            const action = exportRes.data.result;
-            const outputFormat = action?.data?.output_format || "export_vat_book";
-            const finalOptions = action?.data?.options
-                ? (typeof action.data.options === "string" ? JSON.parse(action.data.options) : action.data.options)
-                : options;
-
-            // 3A. Intentar vía RPC usando el nombre real de outputFormat (ej. export_ar_vat_book)
-            const metodosRpc = [...new Set([outputFormat, "export_ar_vat_book", "export_vat_book"])];
-            for (const metodoRpc of metodosRpc) {
-                try {
-                    const directRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
-                        jsonrpc: "2.0",
-                        method: "call",
-                        params: {
-                            model: "l10n_ar.tax.report.handler",
-                            method: metodoRpc,
-                            args: [[], finalOptions],
-                            kwargs: { context }
-                        }
-                    }, { headers });
-
-                    if (directRes.data.error) {
-                        errores.push(`handler.${metodoRpc}: ${directRes.data.error.data?.message || directRes.data.error.message}`);
-                        continue;
-                    }
-
-                    const fileInfo = directRes.data.result;
-                    if (fileInfo && fileInfo.file_content) {
-                        const base64Zip = Buffer.isBuffer(fileInfo.file_content)
-                            ? fileInfo.file_content.toString('base64')
-                            : String(fileInfo.file_content);
-
-                        return res.json({
-                            jsonrpc: "2.0",
-                            id,
-                            result: {
-                                content: [{
-                                    type: "text",
-                                    text: JSON.stringify({
-                                        file_name: fileInfo.file_name || `libro_iva_${fecha_desde}_${fecha_hasta}.zip`,
-                                        file_type: fileInfo.file_type || "zip",
-                                        base64_zip: base64Zip
-                                    })
-                                }]
-                            }
-                        });
-                    }
-                } catch (rpcErr) {
-                    errores.push(`handler.${metodoRpc} exception: ${rpcErr.message}`);
-                }
-            }
-
-            // 3B. Fallback HTTP contra /account_reports con token CSRF extraído de la sesión
-            const sessionInfoRes = await axios.post(`${ODOO_URL}/web/session/get_session_info`, {
-                jsonrpc: "2.0",
-                method: "call",
-                params: {}
-            }, { headers });
-
-            let csrfToken = sessionInfoRes.data?.result?.csrf_token || "";
-            if (!csrfToken) {
-                const webRes = await axios.get(`${ODOO_URL}/web`, { headers });
-                const csrfMatch = String(webRes.data).match(/csrf_token["']?\s*[:=]\s*["']([^"']+)["']/);
-                csrfToken = csrfMatch ? csrfMatch[1] : "";
-            }
-
-            const form = new FormData();
-            form.append("model", action?.data?.model || "account.report");
-            form.append("options", typeof action?.data?.options === "string" ? action.data.options : JSON.stringify(finalOptions));
-            form.append("output_format", outputFormat);
-            if (csrfToken) form.append("csrf_token", csrfToken);
-
-            const downloadRes = await axios.post(`${ODOO_URL}/account_reports`, form, {
-                headers,
-                responseType: 'arraybuffer'
-            });
-
-            const contentDisposition = downloadRes.headers['content-disposition'] || "";
-            const fileNameMatch = contentDisposition.match(/filename\*?=(?:UTF-8''|")?([^";\n]+)/i);
-            const fileName = fileNameMatch ? decodeURIComponent(fileNameMatch[1].replace(/"/g, "")) : `libro_iva_${fecha_desde}_${fecha_hasta}.zip`;
-            const base64Zip = Buffer.from(downloadRes.data).toString('base64');
 
             return res.json({
                 jsonrpc: "2.0",
                 id,
-                result: {
-                    content: [{
-                        type: "text",
-                        text: JSON.stringify({
-                            file_name: fileName,
-                            file_type: downloadRes.headers['content-type'] || "application/zip",
-                            base64_zip: base64Zip
-                        })
-                    }]
-                }
+                result: { content: [{ type: "text", text: "No se pudo descargar el reporte nativo de compras." }], isError: true }
             });
         } catch (err) {
-            let detalle = `action_output_format=${errores.join(" || ")} | ${err.message}`;
-            if (err.response?.data) {
-                const raw = Buffer.isBuffer(err.response.data)
-                    ? err.response.data.toString('utf8')
-                    : JSON.stringify(err.response.data);
-                // Limpiar HTML y tomar el final donde Odoo imprime el Traceback de Python
-                const textoLimpio = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
-                detalle += ` | Traceback Odoo (${err.response.status}): ${textoLimpio.slice(-1800)}`;
-            }
             return res.json({
                 jsonrpc: "2.0",
                 id,
-                result: { content: [{ type: "text", text: detalle }], isError: true }
+                result: { content: [{ type: "text", text: `Error generando Libro IVA / CITI: ${err.message}` }], isError: true }
             });
         }
     }

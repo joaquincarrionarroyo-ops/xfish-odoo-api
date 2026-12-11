@@ -438,7 +438,7 @@ app.post('/mcp', async (req, res) => {
             result: {
                 protocolVersion: "2024-11-05",
                 capabilities: { tools: {} },
-                serverInfo: { name: "xfish-odoo-mcp", version: "1.1.0" }
+                serverInfo: { name: "xfish-odoo-mcp", version: "1.2.0" }
             }
         });
     }
@@ -456,14 +456,14 @@ app.post('/mcp', async (req, res) => {
                 tools: [
                     {
                         name: "query_odoo",
-                        description: "Consulta registros, adjuntos (ir.attachment) o totales agrupados en Odoo 18 (solo lectura). Usar read_group para sumar ventas o agrupar por vendedor/empresa, y search_read para listar registros.",
+                        description: "Consulta registros, adjuntos (ir.attachment), reportes (account.report) o totales agrupados en Odoo 18 (solo lectura). Usar read_group para sumar ventas o agrupar por vendedor/empresa, y search_read para listar registros.",
                         inputSchema: {
                             type: "object",
                             required: ["model"],
                             properties: {
                                 model: {
                                     type: "string",
-                                    description: "Ej: sale.order, sale.order.line, account.move, product.product, stock.quant, res.partner, crm.lead, ir.attachment"
+                                    description: "Ej: sale.order, sale.order.line, account.move, product.product, stock.quant, res.partner, crm.lead, ir.attachment, account.report"
                                 },
                                 odoo_method: {
                                     type: "string",
@@ -503,10 +503,11 @@ app.post('/mcp', async (req, res) => {
                             type: "object",
                             required: ["fecha_desde", "fecha_hasta"],
                             properties: {
-                                fecha_desde: { type: "string", description: "Formato YYYY-MM-DD, ej: 2026-11-01" },
-                                fecha_hasta: { type: "string", description: "Formato YYYY-MM-DD, ej: 2026-11-30" },
+                                fecha_desde: { type: "string", description: "Formato YYYY-MM-DD, ej: 2026-12-01" },
+                                fecha_hasta: { type: "string", description: "Formato YYYY-MM-DD, ej: 2026-12-31" },
                                 tipo: { type: "string", enum: ["sale", "purchase"], default: "sale", description: "sale = Ventas, purchase = Compras" },
-                                company_id: { type: "integer", description: "ID de la compañía (opcional)" }
+                                company_id: { type: "integer", description: "ID de la compañía (opcional)" },
+                                report_id: { type: "integer", description: "ID exacto del account.report (opcional)" }
                             }
                         }
                     }
@@ -575,35 +576,40 @@ app.post('/mcp', async (req, res) => {
                 return res.json({ jsonrpc: "2.0", id, error: { code: -32001, message: "Falta header x-odoo-password" } });
             }
 
-            const { fecha_desde, fecha_hasta, tipo = "sale", company_id } = params.arguments || {};
+            const { fecha_desde, fecha_hasta, tipo = "sale", company_id, report_id } = params.arguments || {};
             const sessionId = await autenticarOdoo(ODOO_API_KEY);
             const headers = { 'Cookie': `session_id=${sessionId}` };
             const context = company_id ? { allowed_company_ids: [Number(company_id)] } : {};
 
-            const repRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
-                jsonrpc: "2.0",
-                method: "call",
-                params: {
-                    model: "account.report",
-                    method: "search_read",
-                    args: [[["name", "ilike", "IVA"]]],
-                    kwargs: { fields: ["id", "name"], limit: 10, context }
-                }
-            }, { headers });
+            let targetReportId = report_id ? Number(report_id) : null;
 
-            const reportes = repRes.data.result || [];
-            const report = reportes.find(r =>
-                tipo === "purchase"
-                    ? /compra/i.test(r.name)
-                    : /venta/i.test(r.name) || /iva/i.test(r.name)
-            ) || reportes[0];
-
-            if (!report) {
-                return res.json({
+            if (!targetReportId) {
+                const repRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
                     jsonrpc: "2.0",
-                    id,
-                    result: { content: [{ type: "text", text: "No se encontró el reporte de Libro IVA en account.report." }], isError: true }
-                });
+                    method: "call",
+                    params: {
+                        model: "account.report",
+                        method: "search_read",
+                        args: [["|", ["name", "ilike", "VAT book"], ["name", "ilike", "Libro de IVA"]]],
+                        kwargs: { fields: ["id", "name"], limit: 10, context }
+                    }
+                }, { headers });
+
+                const reportes = repRes.data.result || [];
+                const report = reportes.find(r =>
+                    tipo === "purchase"
+                        ? /compra|purchase/i.test(r.name)
+                        : /venta|sale/i.test(r.name)
+                ) || reportes[0];
+
+                if (!report) {
+                    return res.json({
+                        jsonrpc: "2.0",
+                        id,
+                        result: { content: [{ type: "text", text: "No se encontró el reporte 'VAT book' / 'Libro de IVA' en account.report." }], isError: true }
+                    });
+                }
+                targetReportId = report.id;
             }
 
             const optsRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
@@ -612,7 +618,7 @@ app.post('/mcp', async (req, res) => {
                 params: {
                     model: "account.report",
                     method: "get_options",
-                    args: [[report.id], { date: { date_from: fecha_desde, date_to: fecha_hasta, filter: "custom" } }],
+                    args: [[targetReportId], { date: { date_from: fecha_desde, date_to: fecha_hasta, filter: "custom" } }],
                     kwargs: { context }
                 }
             }, { headers });
@@ -625,7 +631,7 @@ app.post('/mcp', async (req, res) => {
                 params: {
                     model: "account.report",
                     method: "export_file",
-                    args: [[report.id], options, "export_vat_book"],
+                    args: [[targetReportId], options, "export_vat_book"],
                     kwargs: { context }
                 }
             }, { headers });
@@ -636,7 +642,7 @@ app.post('/mcp', async (req, res) => {
                     jsonrpc: "2.0",
                     id,
                     result: {
-                        content: [{ type: "text", text: `Respuesta inesperada de Odoo al exportar: ${JSON.stringify(exportRes.data)}` }],
+                        content: [{ type: "text", text: `Respuesta inesperada de Odoo al exportar (report_id=${targetReportId}): ${JSON.stringify(exportRes.data)}` }],
                         isError: true
                     }
                 });
@@ -663,3 +669,6 @@ app.post('/mcp', async (req, res) => {
 
     return res.status(400).json({ jsonrpc: "2.0", id, error: { code: -32601, message: "Método no soportado" } });
 });
+
+const PORT = process.env.PORT || 10000;
+app.listen(PORT, () => console.log(`Servidor en puerto ${PORT}`));

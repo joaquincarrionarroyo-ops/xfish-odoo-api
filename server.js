@@ -397,7 +397,7 @@ const PORT = process.env.PORT || 10000;
 app.listen(PORT, () => console.log(`Servidor en puerto ${PORT}`));
 
 // -------------------------------------------------------------------
-// 7. ENDPOINT MCP PARA COMPLEMENTOS DE CHATGPT PLUS (SOLO LECTURA)
+// 7. ENDPOINT MCP PARA CODEX (SOLO LECTURA + EXPORTACIÓN LIBRO IVA AR)
 // -------------------------------------------------------------------
 const MODELOS_PERMITIDOS_GPT = new Set([
     "sale.order", "sale.order.line",
@@ -405,8 +405,27 @@ const MODELOS_PERMITIDOS_GPT = new Set([
     "purchase.order", "purchase.order.line",
     "product.product", "product.template",
     "stock.quant", "stock.picking",
-    "res.partner", "res.users", "crm.team", "crm.lead"
+    "res.partner", "res.users", "crm.team", "crm.lead",
+    "ir.attachment", "account.report"
 ]);
+
+async function autenticarOdoo(apiKey) {
+    const authRes = await axios.post(`${ODOO_URL}/web/session/authenticate`, {
+        jsonrpc: "2.0",
+        method: "call",
+        params: { db: ODOO_DB, login: ODOO_USER, password: apiKey }
+    });
+
+    let sessionId = null;
+    if (authRes.headers['set-cookie']) {
+        const c = authRes.headers['set-cookie'].find(c => c.startsWith('session_id='));
+        if (c) sessionId = c.split(';')[0].split('=')[1];
+    }
+    if (!sessionId && authRes.data.result?.session_id) {
+        sessionId = authRes.data.result.session_id;
+    }
+    return sessionId;
+}
 
 app.post('/mcp', async (req, res) => {
     const { id, method, params } = req.body || {};
@@ -419,7 +438,7 @@ app.post('/mcp', async (req, res) => {
             result: {
                 protocolVersion: "2024-11-05",
                 capabilities: { tools: {} },
-                serverInfo: { name: "xfish-odoo-mcp", version: "1.0.0" }
+                serverInfo: { name: "xfish-odoo-mcp", version: "1.1.0" }
             }
         });
     }
@@ -428,34 +447,75 @@ app.post('/mcp', async (req, res) => {
         return res.status(200).end();
     }
 
-    // 2. Lista de herramientas que ve ChatGPT
+    // 2. Lista de herramientas expuestas a Codex
     if (method === 'tools/list') {
         return res.json({
             jsonrpc: "2.0",
             id,
             result: {
-                tools: [{
-                    name: "query_odoo",
-                    description: "Consulta registros o totales agrupados en Odoo 18 (solo lectura). Usar read_group para sumar ventas o agrupar por vendedor/empresa, y search_read para listar registros.",
-                    inputSchema: {
-                        type: "object",
-                        required: ["model"],
-                        properties: {
-                            model: { type: "string", description: "Ej: sale.order, sale.order.line, account.move, product.product, stock.quant, res.partner, crm.lead" },
-                            odoo_method: { type: "string", enum: ["search_read", "read_group"], default: "search_read" },
-                            domain: { type: "array", items: {}, description: "Filtro Odoo, ej: [['state','in',['sale','done']],['date_order','>=','2026-12-01']]" },
-                            fields: { type: "array", items: { type: "string" }, description: "Campos a traer o sumar" },
-                            groupby: { type: "array", items: { type: "string" }, description: "Solo para read_group, ej: ['user_id'] o ['company_id']" },
-                            limit: { type: "integer", default: 50 },
-                            order: { type: "string", description: "Ej: date_order desc" }
+                tools: [
+                    {
+                        name: "query_odoo",
+                        description: "Consulta registros, adjuntos (ir.attachment) o totales agrupados en Odoo 18 (solo lectura). Usar read_group para sumar ventas o agrupar por vendedor/empresa, y search_read para listar registros.",
+                        inputSchema: {
+                            type: "object",
+                            required: ["model"],
+                            properties: {
+                                model: {
+                                    type: "string",
+                                    description: "Ej: sale.order, sale.order.line, account.move, product.product, stock.quant, res.partner, crm.lead, ir.attachment"
+                                },
+                                odoo_method: {
+                                    type: "string",
+                                    enum: ["search_read", "read_group"],
+                                    default: "search_read"
+                                },
+                                domain: {
+                                    type: "array",
+                                    items: {},
+                                    description: "Filtro Odoo, ej: [['state','in',['sale','done']],['date_order','>=','2026-12-01']]"
+                                },
+                                fields: {
+                                    type: "array",
+                                    items: { type: "string" },
+                                    description: "Campos a traer o sumar"
+                                },
+                                groupby: {
+                                    type: "array",
+                                    items: { type: "string" },
+                                    description: "Solo para read_group, ej: ['user_id'] o ['company_id']"
+                                },
+                                limit: {
+                                    type: "integer",
+                                    default: 50
+                                },
+                                order: {
+                                    type: "string",
+                                    description: "Ej: date_order desc"
+                                }
+                            }
+                        }
+                    },
+                    {
+                        name: "exportar_libro_iva",
+                        description: "Genera y descarga el ZIP del Libro IVA Digital / CITI argentino desde Odoo 18 para un rango de fechas y tipo (ventas o compras).",
+                        inputSchema: {
+                            type: "object",
+                            required: ["fecha_desde", "fecha_hasta"],
+                            properties: {
+                                fecha_desde: { type: "string", description: "Formato YYYY-MM-DD, ej: 2026-11-01" },
+                                fecha_hasta: { type: "string", description: "Formato YYYY-MM-DD, ej: 2026-11-30" },
+                                tipo: { type: "string", enum: ["sale", "purchase"], default: "sale", description: "sale = Ventas, purchase = Compras" },
+                                company_id: { type: "integer", description: "ID de la compañía (opcional)" }
+                            }
                         }
                     }
-                }]
+                ]
             }
         });
     }
 
-    // 3. Ejecución de la consulta contra Odoo
+    // 3A. Ejecución de consultas de solo lectura
     if (method === 'tools/call' && params?.name === 'query_odoo') {
         try {
             const ODOO_API_KEY = req.headers['x-odoo-password'];
@@ -477,19 +537,7 @@ app.post('/mcp', async (req, res) => {
                 return res.json({ jsonrpc: "2.0", id, error: { code: -32602, message: `Modelo '${model}' no permitido` } });
             }
 
-            const authRes = await axios.post(`${ODOO_URL}/web/session/authenticate`, {
-                jsonrpc: "2.0",
-                method: "call",
-                params: { db: ODOO_DB, login: ODOO_USER, password: ODOO_API_KEY }
-            });
-
-            let sessionId = null;
-            if (authRes.headers['set-cookie']) {
-                const c = authRes.headers['set-cookie'].find(c => c.startsWith('session_id='));
-                if (c) sessionId = c.split(';')[0].split('=')[1];
-            }
-            if (!sessionId && authRes.data.result?.session_id) sessionId = authRes.data.result.session_id;
-
+            const sessionId = await autenticarOdoo(ODOO_API_KEY);
             const rpcPayload = odoo_method === "read_group"
                 ? { jsonrpc: "2.0", method: "call", params: { model, method: "read_group", args: [domain, fields, groupby], kwargs: { lazy: false } } }
                 : { jsonrpc: "2.0", method: "call", params: { model, method: "search_read", args: [domain], kwargs: { fields, limit: Math.min(Number(limit) || 50, 200), ...(order ? { order } : {}) } } };
@@ -512,6 +560,100 @@ app.post('/mcp', async (req, res) => {
                 id,
                 result: {
                     content: [{ type: "text", text: JSON.stringify({ count: records.length, records }) }]
+                }
+            });
+        } catch (err) {
+            return res.json({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message } });
+        }
+    }
+
+    // 3B. Ejecución de exportación del ZIP del Libro IVA / CITI (AR)
+    if (method === 'tools/call' && params?.name === 'exportar_libro_iva') {
+        try {
+            const ODOO_API_KEY = req.headers['x-odoo-password'];
+            if (!ODOO_API_KEY) {
+                return res.json({ jsonrpc: "2.0", id, error: { code: -32001, message: "Falta header x-odoo-password" } });
+            }
+
+            const { fecha_desde, fecha_hasta, tipo = "sale", company_id } = params.arguments || {};
+            const sessionId = await autenticarOdoo(ODOO_API_KEY);
+            const headers = { 'Cookie': `session_id=${sessionId}` };
+            const context = company_id ? { allowed_company_ids: [Number(company_id)] } : {};
+
+            const repRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
+                jsonrpc: "2.0",
+                method: "call",
+                params: {
+                    model: "account.report",
+                    method: "search_read",
+                    args: [[["name", "ilike", "IVA"]]],
+                    kwargs: { fields: ["id", "name"], limit: 10, context }
+                }
+            }, { headers });
+
+            const reportes = repRes.data.result || [];
+            const report = reportes.find(r =>
+                tipo === "purchase"
+                    ? /compra/i.test(r.name)
+                    : /venta/i.test(r.name) || /iva/i.test(r.name)
+            ) || reportes[0];
+
+            if (!report) {
+                return res.json({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { content: [{ type: "text", text: "No se encontró el reporte de Libro IVA en account.report." }], isError: true }
+                });
+            }
+
+            const optsRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
+                jsonrpc: "2.0",
+                method: "call",
+                params: {
+                    model: "account.report",
+                    method: "get_options",
+                    args: [[report.id], { date: { date_from: fecha_desde, date_to: fecha_hasta, filter: "custom" } }],
+                    kwargs: { context }
+                }
+            }, { headers });
+
+            const options = optsRes.data.result;
+
+            const exportRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
+                jsonrpc: "2.0",
+                method: "call",
+                params: {
+                    model: "account.report",
+                    method: "export_file",
+                    args: [[report.id], options, "export_vat_book"],
+                    kwargs: { context }
+                }
+            }, { headers });
+
+            const fileInfo = exportRes.data.result;
+            if (!fileInfo || !fileInfo.file_content) {
+                return res.json({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                        content: [{ type: "text", text: `Respuesta inesperada de Odoo al exportar: ${JSON.stringify(exportRes.data)}` }],
+                        isError: true
+                    }
+                });
+            }
+
+            return res.json({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                    content: [{
+                        type: "text",
+                        text: JSON.stringify({
+                            file_name: fileInfo.file_name,
+                            file_type: fileInfo.file_type,
+                            base64_zip: fileInfo.file_content
+                        })
+                    }]
                 }
             });
         } catch (err) {

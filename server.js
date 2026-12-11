@@ -434,7 +434,7 @@ app.post('/mcp', async (req, res) => {
             result: {
                 protocolVersion: "2024-11-05",
                 capabilities: { tools: {} },
-                serverInfo: { name: "xfish-odoo-mcp", version: "1.3.0" }
+                serverInfo: { name: "xfish-odoo-mcp", version: "1.4.0" }
             }
         });
     }
@@ -619,7 +619,7 @@ app.post('/mcp', async (req, res) => {
 
             const options = optsRes.data.result;
 
-            // 2. Pedir la acción de descarga a Odoo
+            // 2. Obtener la acción de descarga (trae los options ya preparados para export_vat_book)
             const exportRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
                 jsonrpc: "2.0",
                 method: "call",
@@ -632,49 +632,27 @@ app.post('/mcp', async (req, res) => {
             }, { headers });
 
             const action = exportRes.data.result;
+            const finalOptions = action?.data?.options
+                ? (typeof action.data.options === "string" ? JSON.parse(action.data.options) : action.data.options)
+                : options;
 
-            // Si Odoo devolvió el contenido directo
-            if (action && action.file_content) {
-                return res.json({
-                    jsonrpc: "2.0",
-                    id,
-                    result: {
-                        content: [{
-                            type: "text",
-                            text: JSON.stringify({
-                                file_name: action.file_name,
-                                file_type: action.file_type,
-                                base64_zip: action.file_content
-                            })
-                        }]
-                    }
-                });
-            }
+            // 3. Llamar directo por RPC al método export_vat_book del modelo account.report
+            const directRes = await axios.post(`${ODOO_URL}/web/dataset/call_kw`, {
+                jsonrpc: "2.0",
+                method: "call",
+                params: {
+                    model: "account.report",
+                    method: "export_vat_book",
+                    args: [[targetReportId], finalOptions],
+                    kwargs: { context }
+                }
+            }, { headers });
 
-            // 3. Ejecutar la acción ir_actions_account_report_download contra /account_reports
-            if (action && action.type === "ir_actions_account_report_download" && action.data) {
-                const webRes = await axios.get(`${ODOO_URL}/web`, { headers });
-                const csrfMatch = String(webRes.data).match(/csrf_token:\s*["']([^"']+)["']/);
-                const csrfToken = csrfMatch ? csrfMatch[1] : "";
-
-                const formBody = new URLSearchParams();
-                formBody.append("model", action.data.model || "account.report");
-                formBody.append("options", typeof action.data.options === "string" ? action.data.options : JSON.stringify(action.data.options));
-                formBody.append("output_format", action.data.output_format || "export_vat_book");
-                if (csrfToken) formBody.append("csrf_token", csrfToken);
-
-                const downloadRes = await axios.post(`${ODOO_URL}/account_reports`, formBody.toString(), {
-                    headers: {
-                        ...headers,
-                        'Content-Type': 'application/x-www-form-urlencoded'
-                    },
-                    responseType: 'arraybuffer'
-                });
-
-                const contentDisposition = downloadRes.headers['content-disposition'] || "";
-                const fileNameMatch = contentDisposition.match(/filename\*?=(?:UTF-8''|")?([^";\n]+)/i);
-                const fileName = fileNameMatch ? decodeURIComponent(fileNameMatch[1].replace(/"/g, "")) : `libro_iva_${fecha_desde}_${fecha_hasta}.zip`;
-                const base64Zip = Buffer.from(downloadRes.data).toString('base64');
+            const fileInfo = directRes.data.result;
+            if (fileInfo && fileInfo.file_content) {
+                const base64Zip = Buffer.isBuffer(fileInfo.file_content)
+                    ? fileInfo.file_content.toString('base64')
+                    : String(fileInfo.file_content);
 
                 return res.json({
                     jsonrpc: "2.0",
@@ -683,8 +661,8 @@ app.post('/mcp', async (req, res) => {
                         content: [{
                             type: "text",
                             text: JSON.stringify({
-                                file_name: fileName,
-                                file_type: downloadRes.headers['content-type'] || "application/zip",
+                                file_name: fileInfo.file_name || `libro_iva_${fecha_desde}_${fecha_hasta}.zip`,
+                                file_type: fileInfo.file_type || "zip",
                                 base64_zip: base64Zip
                             })
                         }]
@@ -692,16 +670,54 @@ app.post('/mcp', async (req, res) => {
                 });
             }
 
+            // 4. Fallback HTTP multipart/form-data contra /account_reports
+            const webRes = await axios.get(`${ODOO_URL}/web`, { headers });
+            const csrfMatch = String(webRes.data).match(/csrf_token["']?\s*[:=]\s*["']([^"']+)["']/);
+            const csrfToken = csrfMatch ? csrfMatch[1] : "";
+
+            const form = new FormData();
+            form.append("model", "account.report");
+            form.append("options", JSON.stringify(finalOptions));
+            form.append("output_format", "export_vat_book");
+            if (csrfToken) form.append("csrf_token", csrfToken);
+
+            const downloadRes = await axios.post(`${ODOO_URL}/account_reports`, form, {
+                headers,
+                responseType: 'arraybuffer'
+            });
+
+            const contentDisposition = downloadRes.headers['content-disposition'] || "";
+            const fileNameMatch = contentDisposition.match(/filename\*?=(?:UTF-8''|")?([^";\n]+)/i);
+            const fileName = fileNameMatch ? decodeURIComponent(fileNameMatch[1].replace(/"/g, "")) : `libro_iva_${fecha_desde}_${fecha_hasta}.zip`;
+            const base64Zip = Buffer.from(downloadRes.data).toString('base64');
+
             return res.json({
                 jsonrpc: "2.0",
                 id,
                 result: {
-                    content: [{ type: "text", text: `Respuesta inesperada de Odoo al exportar (report_id=${targetReportId}): ${JSON.stringify(exportRes.data)}` }],
-                    isError: true
+                    content: [{
+                        type: "text",
+                        text: JSON.stringify({
+                            file_name: fileName,
+                            file_type: downloadRes.headers['content-type'] || "application/zip",
+                            base64_zip: base64Zip
+                        })
+                    }]
                 }
             });
         } catch (err) {
-            return res.json({ jsonrpc: "2.0", id, error: { code: -32000, message: err.message } });
+            let detalle = err.message;
+            if (err.response?.data) {
+                const raw = Buffer.isBuffer(err.response.data)
+                    ? err.response.data.toString('utf8')
+                    : JSON.stringify(err.response.data);
+                detalle += ` | Detalle Odoo (${err.response.status}): ${raw.slice(0, 1200)}`;
+            }
+            return res.json({
+                jsonrpc: "2.0",
+                id,
+                result: { content: [{ type: "text", text: detalle }], isError: true }
+            });
         }
     }
 
